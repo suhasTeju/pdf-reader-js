@@ -14,6 +14,7 @@ import {
   clampCamera,
   type ViewportSize,
 } from '../utils/camera-math';
+import { isIOSMobile } from '../utils/mobile-config';
 
 export interface EngineDeps {
   narrationStore: NarrationStoreApi;
@@ -27,6 +28,22 @@ export interface EngineDeps {
    * visually in a narration context. Default: 3500ms.
    */
   minOverlayDurationMs?: number;
+  /**
+   * When true, only ONE annotation overlay is on-screen at any time: every
+   * new overlay-emitting step first clears all prior overlays and their
+   * auto-removal timers.
+   *
+   * Defaults to `isIOSMobile()` — on iOS Safari/WebKit, stacking 2-3 overlays
+   * (e.g. highlight + box + underline + callout) on the same anchor is the
+   * single biggest remaining crash vector we've measured. The GPU
+   * compositor rejects the layer combination long before the canvas cap
+   * kicks in. Dropping to one overlay at a time sacrifices overlay chaining
+   * on iOS for a hard stability guarantee.
+   *
+   * Pass `false` explicitly to force multi-overlay mode even on iOS (e.g.
+   * for tests or a deliberate opt-out in the consumer).
+   */
+  singleActiveOverlay?: boolean;
 }
 
 const DEFAULT_MIN_OVERLAY_MS = 3500;
@@ -51,9 +68,18 @@ export class StoryboardEngine {
     ReturnType<typeof setTimeout>
   >();
   private currentStoryboardId = 0;
+  /**
+   * Resolved value of `deps.singleActiveOverlay`. Cached at construction so
+   * each step dispatch is a single branch rather than a per-call
+   * userAgent sniff, and so the policy stays stable for the engine's
+   * lifetime (a viewport flip that recreates the engine will re-evaluate).
+   */
+  private readonly singleActiveOverlay: boolean;
 
   constructor(deps: EngineDeps) {
     this.deps = deps;
+    this.singleActiveOverlay =
+      deps.singleActiveOverlay ?? isIOSMobile();
   }
 
   /**
@@ -269,6 +295,20 @@ export class StoryboardEngine {
       createdAt: Date.now(),
       expiresAt: Date.now() + visibleMs,
     };
+
+    // iOS-mobile safety rail: enforce at most ONE annotation overlay on
+    // screen. Crashes we traced in Sentry on iPhone Safari cluster hard
+    // around the moment a second/third overlay composites on top of an
+    // existing one (highlight + box + underline on the same anchor).
+    // Clearing prior overlays + their auto-removal timers before adding
+    // the new one keeps the compositor working with exactly one SVG layer
+    // plus the base canvas at any instant. The next storyboard can still
+    // paint fresh overlays — only same-moment stacking is prevented.
+    if (this.singleActiveOverlay) {
+      this.cancelAllRemovalTimers();
+      narrationStore.getState().clearOverlays();
+    }
+
     narrationStore.getState().addOverlay(overlay);
 
     // Auto-remove when expired. This timer lives OUTSIDE pendingStepTimers so

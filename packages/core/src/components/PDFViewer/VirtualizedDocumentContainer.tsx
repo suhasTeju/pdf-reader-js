@@ -88,6 +88,16 @@ export const VirtualizedDocumentContainer = memo(function VirtualizedDocumentCon
     activeColor,
   } = useHighlights();
 
+  // Track default page dimensions, taken from page 1. Most PDFs are uniform,
+  // so using page 1's dimensions for unknown pages gives a layout that's
+  // already correct for the vast majority of pages.
+  const [defaultDims, setDefaultDims] = useState<{ width: number; height: number }>({
+    width: DEFAULT_PAGE_WIDTH,
+    height: DEFAULT_PAGE_HEIGHT,
+  });
+  // Bumped whenever pageDimensionsCache changes so layout recomputes.
+  const [dimsVersion, setDimsVersion] = useState(0);
+
   // Clear cache when document changes
   useEffect(() => {
     if (document !== documentRef.current) {
@@ -98,49 +108,65 @@ export const VirtualizedDocumentContainer = memo(function VirtualizedDocumentCon
     }
   }, [document]);
 
-  // Calculate page positions
+  // Cached dimensions are rotation-dependent, so invalidate them when
+  // rotation changes. The default-dims effect will re-seed page 1 and the
+  // visible-page loader will re-record the others as they come back into
+  // view.
+  useEffect(() => {
+    pageDimensionsCache.current.clear();
+    setDimsVersion((v) => v + 1);
+  }, [rotation]);
+
+  // Fetch page 1 dimensions once per document so we can use them as the
+  // placeholder height for every other page. CRITICAL: do NOT iterate every
+  // page here — for a 400 MB PDF that triggers thousands of network
+  // round-trips and forces the entire document into memory just to lay out
+  // the scroll container.
   useEffect(() => {
     if (!document || numPages === 0) return;
-
-    const calculatePageInfos = async () => {
-      const infos: PageInfo[] = [];
-      let currentTop = 0;
-
-      for (let i = 1; i <= numPages; i++) {
-        // Try to get cached dimensions or use default
-        let dimensions = pageDimensionsCache.current.get(i);
-
-        if (!dimensions) {
-          try {
-            const page = pageCache.current.get(i) || await document.getPage(i);
-            if (!pageCache.current.has(i)) {
-              pageCache.current.set(i, page);
-            }
-            const viewport = page.getViewport({ scale: 1, rotation });
-            dimensions = { width: viewport.width, height: viewport.height };
-            pageDimensionsCache.current.set(i, dimensions);
-          } catch {
-            dimensions = { width: DEFAULT_PAGE_WIDTH, height: DEFAULT_PAGE_HEIGHT };
-          }
-        }
-
-        const scaledHeight = Math.floor(dimensions.height * scale);
-
-        infos.push({
-          pageNumber: i,
-          top: currentTop,
-          height: scaledHeight,
-        });
-
-        currentTop += scaledHeight + pageGap;
+    let cancelled = false;
+    (async () => {
+      try {
+        const page = pageCache.current.get(1) ?? (await document.getPage(1));
+        if (cancelled) return;
+        pageCache.current.set(1, page);
+        const viewport = page.getViewport({ scale: 1, rotation });
+        const dims = { width: viewport.width, height: viewport.height };
+        pageDimensionsCache.current.set(1, dims);
+        setDefaultDims(dims);
+        setDimsVersion((v) => v + 1);
+      } catch {
+        // Document may have been destroyed; fall back to defaults.
       }
-
-      setPageInfos(infos);
-      setTotalHeight(currentTop - pageGap); // Remove last gap
+    })();
+    return () => {
+      cancelled = true;
     };
+  }, [document, numPages, rotation]);
 
-    calculatePageInfos();
-  }, [document, numPages, scale, rotation, pageGap]);
+  // Calculate page positions using cached dimensions where known, falling
+  // back to `defaultDims` for unknown pages. Layout recomputes when
+  // `dimsVersion` bumps as more pages are loaded with different dimensions.
+  useEffect(() => {
+    if (!document || numPages === 0) {
+      setPageInfos([]);
+      setTotalHeight(0);
+      return;
+    }
+
+    const infos: PageInfo[] = [];
+    let currentTop = 0;
+
+    for (let i = 1; i <= numPages; i++) {
+      const dimensions = pageDimensionsCache.current.get(i) ?? defaultDims;
+      const scaledHeight = Math.floor(dimensions.height * scale);
+      infos.push({ pageNumber: i, top: currentTop, height: scaledHeight });
+      currentTop += scaledHeight + pageGap;
+    }
+
+    setPageInfos(infos);
+    setTotalHeight(Math.max(0, currentTop - pageGap)); // Remove last gap
+  }, [document, numPages, scale, rotation, pageGap, defaultDims, dimsVersion]);
 
   // Update visible pages based on scroll
   const updateVisiblePages = useCallback(() => {
@@ -210,6 +236,7 @@ export const VirtualizedDocumentContainer = memo(function VirtualizedDocumentCon
     const loadPages = async () => {
       const newPageObjects = new Map(pageObjects);
       let hasChanges = false;
+      let dimsChanged = false;
 
       for (const pageNum of visiblePages) {
         if (!newPageObjects.has(pageNum)) {
@@ -221,6 +248,17 @@ export const VirtualizedDocumentContainer = memo(function VirtualizedDocumentCon
             }
             newPageObjects.set(pageNum, page);
             hasChanges = true;
+
+            // Record real dimensions on first sight of this page so the
+            // virtual layout corrects itself for non-uniform PDFs.
+            if (!pageDimensionsCache.current.has(pageNum)) {
+              const vp = page.getViewport({ scale: 1, rotation });
+              pageDimensionsCache.current.set(pageNum, {
+                width: vp.width,
+                height: vp.height,
+              });
+              dimsChanged = true;
+            }
           } catch (error) {
             // Silently ignore errors from document switching/destruction
             const errorMessage = error instanceof Error ? error.message : String(error);
@@ -248,10 +286,13 @@ export const VirtualizedDocumentContainer = memo(function VirtualizedDocumentCon
       if (hasChanges) {
         setPageObjects(newPageObjects);
       }
+      if (dimsChanged) {
+        setDimsVersion((v) => v + 1);
+      }
     };
 
     loadPages();
-  }, [document, visiblePages, pageObjects]);
+  }, [document, visiblePages, pageObjects, rotation]);
 
   // Handle scroll requests from the store
   useEffect(() => {

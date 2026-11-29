@@ -78,15 +78,12 @@ export const CanvasLayer = memo(function CanvasLayer({
       return;
     }
 
-    // Pick an outputScale that balances clarity vs. the per-tab canvas
-    // memory budget. On iOS Safari a single canvas larger than ~64 MP
-    // (≈256 MB) is enough to get the tab reaped; full devicePixelRatio on
-    // a 200-DPI bbox at DPR=3 blows past that for one US Letter page.
-    // getRenderConfig('auto', ...) returns:
-    //   desktop → DPR itself (unchanged behaviour);
-    //   mobile  → clamp(1.5, DPR*0.75); low-end mobile → clamp(1.0, DPR*0.5).
-    // calculateOptimalCanvasDimensions applies the maxCanvasDimension
-    // clamp on top, so an oversize viewport cannot break through.
+    // Render at full devicePixelRatio so canvas backing pixels match physical
+    // pixels — anything less makes Safari upscale and look blurry. Memory
+    // safety is enforced by `maxCanvasDimension` inside
+    // `calculateOptimalCanvasDimensions`, which only forces a downscale when
+    // the resulting backing store would exceed the per-canvas pixel budget
+    // (e.g. deep zoom on iOS Safari).
     const capabilities = getDeviceCapabilities();
     const renderConfig = getRenderConfig('auto', capabilities);
     const optimal = calculateOptimalCanvasDimensions(

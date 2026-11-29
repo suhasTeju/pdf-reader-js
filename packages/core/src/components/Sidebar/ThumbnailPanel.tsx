@@ -23,10 +23,48 @@ const Thumbnail = memo(function Thumbnail({
   onClick,
   scale,
 }: ThumbnailProps) {
+  const buttonRef = useRef<HTMLButtonElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [isRendered, setIsRendered] = useState(false);
+  // Don't fetch the PDF page until the thumbnail scrolls into the panel's
+  // viewport. Without this gate, mounting the panel for a 1000-page PDF
+  // immediately fires `getPage(n)` for every page — the same kind of
+  // pre-fetch that makes a 400 MB book load entirely just to show the
+  // sidebar.
+  const [shouldRender, setShouldRender] = useState(false);
 
   useEffect(() => {
+    if (shouldRender) return;
+    const el = buttonRef.current;
+    if (!el) return;
+
+    if (typeof IntersectionObserver === 'undefined') {
+      // Fallback for very old browsers — render immediately. Functionally
+      // equivalent to the old behaviour.
+      setShouldRender(true);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            setShouldRender(true);
+            observer.disconnect();
+            break;
+          }
+        }
+      },
+      // 200px root margin so the page is fetched just before it scrolls
+      // into view, hiding the render latency.
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [shouldRender]);
+
+  useEffect(() => {
+    if (!shouldRender) return;
     let cancelled = false;
 
     const renderThumbnail = async () => {
@@ -74,10 +112,11 @@ const Thumbnail = memo(function Thumbnail({
     return () => {
       cancelled = true;
     };
-  }, [document, pageNumber, scale]);
+  }, [document, pageNumber, scale, shouldRender]);
 
   return (
     <button
+      ref={buttonRef}
       onClick={onClick}
       className={cn(
         'thumbnail-item',

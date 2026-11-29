@@ -1,10 +1,18 @@
-import React, { memo, useEffect, useState, useRef, useCallback } from 'react';
+import React, { memo, useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import type { PDFPageProxy } from 'pdfjs-dist';
 import HTMLFlipBook from 'react-pageflip';
 import { PDFPage } from '../PDFPage';
 import { PDFLoadingScreen } from '../PDFLoadingScreen';
 import { usePDFViewer, usePDFViewerStores, useViewerStore } from '../../hooks';
 import { cn } from '../../utils';
+
+/**
+ * How many pages on each side of the current page to keep loaded in book
+ * mode. Anything outside this window renders as an empty placeholder until
+ * the user flips towards it. This is what prevents a 400 MB PDF from
+ * fetching every page just to display the first spread.
+ */
+const BOOK_MODE_OVERSCAN = 4;
 
 export interface BookModeContainerProps {
   className?: string;
@@ -62,11 +70,14 @@ export const BookModeContainer = memo(function BookModeContainer({
   const scrollToPageRequest = useViewerStore((s) => s.scrollToPageRequest);
   const { viewerStore } = usePDFViewerStores();
 
-  // All page proxy objects
-  const [pages, setPages] = useState<(PDFPageProxy | null)[]>([]);
+  // Lazily-populated map of page proxies. Pages outside the overscan window
+  // around `currentPage` are simply absent — they render as empty placeholders
+  // and only get fetched when the user flips towards them.
+  const [pages, setPages] = useState<Map<number, PDFPageProxy>>(new Map());
   // Raw PDF page dimensions (at scale=1, rotation=0)
   const [rawPageDims, setRawPageDims] = useState({ width: 612, height: 792 });
-  const [isLoadingPages, setIsLoadingPages] = useState(false);
+  const [hasFirstPage, setHasFirstPage] = useState(false);
+  const pageRequestsRef = useRef<Set<number>>(new Set());
 
   // Container measurement for responsive sizing
   const containerRef = useRef<HTMLDivElement>(null);
@@ -95,52 +106,93 @@ export const BookModeContainer = memo(function BookModeContainer({
     return () => ro.disconnect();
   }, []);
 
-  // ─── Load all pages from the PDF ──────────────────────────────────
+  // ─── Reset cached pages when the document changes ─────────────────
 
   useEffect(() => {
-    if (!document) {
-      setPages([]);
-      return;
-    }
+    setPages(new Map());
+    pageRequestsRef.current.clear();
+    setHasFirstPage(false);
+  }, [document]);
+
+  // ─── Lazily load pages near the current spread ────────────────────
+  //
+  // This is the load-everything-at-once fix for book mode. We never iterate
+  // `numPages` here — for a 400 MB PDF that fetches the entire document just
+  // to render the first spread.
+
+  useEffect(() => {
+    if (!document || numPages === 0) return;
+
+    const start = Math.max(1, currentPage - BOOK_MODE_OVERSCAN);
+    const end = Math.min(numPages, currentPage + BOOK_MODE_OVERSCAN);
+    const isFirstLoad = !hasFirstPage;
 
     let cancelled = false;
+    const wanted: number[] = [];
+    if (isFirstLoad && !pages.has(1) && !pageRequestsRef.current.has(1)) {
+      // Always request page 1 first — we need its viewport for
+      // `rawPageDims`, which determines the flipbook's display size.
+      wanted.push(1);
+      pageRequestsRef.current.add(1);
+    }
+    for (let i = start; i <= end; i++) {
+      if (pages.has(i) || pageRequestsRef.current.has(i)) continue;
+      wanted.push(i);
+      pageRequestsRef.current.add(i);
+    }
 
-    const loadAllPages = async () => {
-      setIsLoadingPages(true);
-      try {
-        const pagePromises: Promise<PDFPageProxy>[] = [];
-        for (let i = 1; i <= numPages; i++) {
-          pagePromises.push(document.getPage(i));
+    if (wanted.length === 0) return;
+
+    (async () => {
+      const results = await Promise.allSettled(
+        wanted.map((i) => document.getPage(i).then((p) => [i, p] as const))
+      );
+      if (cancelled) return;
+
+      const next = new Map(pages);
+      let firstPageJustLoaded: PDFPageProxy | null = null;
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          const [i, page] = r.value;
+          next.set(i, page);
+          if (i === 1) firstPageJustLoaded = page;
         }
-        const results = await Promise.allSettled(pagePromises);
-
-        if (!cancelled) {
-          const loaded = results.map(r => r.status === 'fulfilled' ? r.value : null);
-          setPages(loaded);
-
-          // Get raw dimensions from first page (scale=1)
-          const firstPage = loaded[0];
-          if (firstPage) {
-            const vp = firstPage.getViewport({ scale: 1, rotation });
-            setRawPageDims({ width: vp.width, height: vp.height });
-          }
+      }
+      // Drop pages outside the window so memory doesn't grow unbounded as the
+      // user flips through a long book. Page 1 is kept so we can always
+      // recover its viewport for `rawPageDims`.
+      for (const i of next.keys()) {
+        if (i !== 1 && (i < start || i > end)) {
+          next.delete(i);
         }
-      } catch {
-        // silently handle
-      } finally {
-        if (!cancelled) setIsLoadingPages(false);
+      }
+      setPages(next);
+
+      if (firstPageJustLoaded) {
+        const vp = firstPageJustLoaded.getViewport({ scale: 1, rotation });
+        setRawPageDims({ width: vp.width, height: vp.height });
+        setHasFirstPage(true);
+      }
+
+      for (const i of wanted) {
+        pageRequestsRef.current.delete(i);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const i of wanted) {
+        pageRequestsRef.current.delete(i);
       }
     };
-
-    loadAllPages();
-    return () => { cancelled = true; };
-  }, [document, numPages, rotation]);
+  }, [document, numPages, currentPage, rotation, pages, hasFirstPage]);
 
   // ─── Update raw page dimensions when rotation changes ──────────────
 
   useEffect(() => {
-    if (pages[0]) {
-      const vp = pages[0].getViewport({ scale: 1, rotation });
+    const firstPage = pages.get(1);
+    if (firstPage) {
+      const vp = firstPage.getViewport({ scale: 1, rotation });
       setRawPageDims({ width: vp.width, height: vp.height });
     }
   }, [pages, rotation]);
@@ -215,8 +267,34 @@ export const BookModeContainer = memo(function BookModeContainer({
 
   const themeClass = theme === 'dark' ? 'dark' : theme === 'sepia' ? 'sepia' : '';
 
-  const ready = !!document && !isLoadingPages && pages.length > 0;
+  // We're "ready" as soon as we have page 1's viewport (and therefore the
+  // flipbook display size). Other pages render placeholders until they
+  // stream in.
+  const ready = !!document && hasFirstPage;
   const hasContainer = containerSize.width > 0 && containerSize.height > 0;
+
+  // Build the children for HTMLFlipBook lazily — react-pageflip needs one
+  // child per page, but each is just a thin <BookPage> that renders an empty
+  // placeholder until its `page` proxy is in the map.
+  const pageChildren = useMemo(() => {
+    if (numPages === 0) return null;
+    const out = new Array<React.ReactNode>(numPages);
+    for (let i = 0; i < numPages; i++) {
+      const pageNumber = i + 1;
+      out[i] = (
+        <BookPage
+          key={pageNumber}
+          pageNumber={pageNumber}
+          page={pages.get(pageNumber) ?? null}
+          scale={renderScale}
+          rotation={rotation}
+          width={displayWidth}
+          height={displayHeight}
+        />
+      );
+    }
+    return out;
+  }, [numPages, pages, renderScale, rotation, displayWidth, displayHeight]);
 
   return (
     <div
@@ -266,17 +344,7 @@ export const BookModeContainer = memo(function BookModeContainer({
           renderOnlyPageLengthChange={false}
           disableFlipByClick={false}
         >
-          {pages.map((page, index) => (
-            <BookPage
-              key={index}
-              pageNumber={index + 1}
-              page={page}
-              scale={renderScale}
-              rotation={rotation}
-              width={displayWidth}
-              height={displayHeight}
-            />
-          ))}
+          {pageChildren}
         </HTMLFlipBook>
       )}
 

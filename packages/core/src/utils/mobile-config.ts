@@ -87,6 +87,36 @@ export function detectDeviceCapabilities(): DeviceCapabilities {
   };
 }
 
+/**
+ * Detect iOS mobile (iPhone/iPad/iPod), including modern iPadOS that reports
+ * as Mac in its user-agent string.
+ *
+ * Used as the default trigger for extra-conservative TutorMode behaviours
+ * (e.g. single-active-overlay mode in StoryboardEngine), because iOS Safari's
+ * WebKit GPU compositor is the device family with the hardest crash ceiling
+ * — per-canvas 16.78 MP cap, unforgiving stacking-context rules around
+ * `will-change`, and a shared memory envelope with the OS.
+ *
+ * NOTE: returns `false` under SSR. Safe to call from module top-level but
+ * prefer calling lazily (e.g. in a class constructor) so it runs once on
+ * the client after hydration.
+ */
+export function isIOSMobile(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') {
+    return false;
+  }
+  const ua = navigator.userAgent || '';
+  // iPhone / iPad / iPod (UA-honest case)
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  // iPadOS 13+ lies: UA says "Macintosh" but maxTouchPoints > 1 on touch iPads.
+  // Exclude real Macs (no touch, or maxTouchPoints === 0).
+  const isAppleTouch =
+    /Mac/i.test(ua) &&
+    typeof navigator.maxTouchPoints === 'number' &&
+    navigator.maxTouchPoints > 1;
+  return isAppleTouch;
+}
+
 // ============================================================================
 // Render Quality Settings
 // ============================================================================
@@ -138,11 +168,19 @@ export function getRenderConfig(
     }
   }
 
+  // Render at FULL device pixel ratio so canvas pixels match physical pixels.
+  // Anything less and CSS upscales the backing store, which is the Safari
+  // "blurry PDF" complaint. Memory safety is enforced via `maxCanvasDimension`
+  // (and `calculateOptimalCanvasDimensions`), which only kicks in when a page
+  // would actually exceed iOS Safari's per-canvas pixel budget — typically
+  // only at deep zoom, not at default scale.
   switch (quality) {
     case 'low':
       return {
-        canvasScaleFactor: Math.min(1, caps.devicePixelRatio * 0.5),
-        maxCanvasDimension: 2048,
+        canvasScaleFactor: caps.devicePixelRatio,
+        // 3072² ≈ 9 MP — fits a full-DPR US Letter (DPR=3 → 1836×2376) at
+        // default scale and caps at deep zoom on memory-constrained iPhones.
+        maxCanvasDimension: 3072,
         overscanPages: 1,
         maxPagesInMemory: 3,
         scrollDebounceMs: 100,
@@ -156,7 +194,8 @@ export function getRenderConfig(
 
     case 'medium':
       return {
-        canvasScaleFactor: Math.min(1.5, caps.devicePixelRatio * 0.75),
+        canvasScaleFactor: caps.devicePixelRatio,
+        // 4096² ≈ 16 MP — within iOS Safari per-canvas budget across versions.
         maxCanvasDimension: 4096,
         overscanPages: 2,
         maxPagesInMemory: 5,
